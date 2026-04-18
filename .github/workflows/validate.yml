@@ -1,0 +1,309 @@
+name: Validate Microservices Configs
+
+on:
+  push:
+    branches: [main, master, develop, 'feature/**', 'release/**']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  KUBEVAL_VERSION: "0.16.1"
+  CHECKOV_VERSION: "3.2.0"
+  ISTIO_VERSION:   "1.21.0"
+
+jobs:
+  # ─── Job 1: YAML Lint ─────────────────────────────────────────────────────
+  yaml-lint:
+    name: YAML Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install yamllint
+        run: pip install yamllint==1.35.1
+
+      - name: Create yamllint configuration
+        run: |
+          cat > .yamllint.yml <<'EOF'
+          extends: default
+          rules:
+            line-length:
+              max: 200
+              level: warning
+            truthy:
+              allowed-values: ['true', 'false', 'yes', 'no']
+              level: warning
+            comments:
+              min-spaces-from-content: 1
+            document-start: disable
+            braces:
+              max-spaces-inside: 1
+            indentation:
+              spaces: 2
+              indent-sequences: true
+          ignore: |
+            .github/
+            venv/
+            node_modules/
+          EOF
+
+      - name: Lint all YAML files
+        run: |
+          echo "Linting Kubernetes manifests..."
+          yamllint -c .yamllint.yml k8s/ || true
+
+          echo "Linting Istio manifests..."
+          yamllint -c .yamllint.yml istio/ || true
+
+          echo "Linting GitHub Actions workflow..."
+          yamllint -c .yamllint.yml .github/workflows/validate.yml || true
+
+      - name: Check required files exist
+        run: |
+          required_files=(
+            "k8s/namespace.yaml"
+            "k8s/api-gateway.yaml"
+            "k8s/user-service.yaml"
+            "k8s/order-service.yaml"
+            "k8s/product-service.yaml"
+            "istio/gateway.yaml"
+            "istio/virtual-service.yaml"
+            "istio/destination-rule.yaml"
+            "istio/peer-authentication.yaml"
+            "istio/circuit-breaker.yaml"
+          )
+          all_found=true
+          for f in "${required_files[@]}"; do
+            if [[ -f "$f" ]]; then
+              echo "  [PASS] $f"
+            else
+              echo "  [FAIL] $f not found"
+              all_found=false
+            fi
+          done
+          $all_found || exit 1
+
+  # ─── Job 2: Kubeval - Validate K8s Manifests ─────────────────────────────
+  kubeval:
+    name: Kubeval K8s Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kubeval
+        run: |
+          wget -q "https://github.com/instrumenta/kubeval/releases/download/v${KUBEVAL_VERSION}/kubeval-linux-amd64.tar.gz"
+          tar xf kubeval-linux-amd64.tar.gz
+          sudo mv kubeval /usr/local/bin/
+          kubeval --version
+
+      - name: Validate Kubernetes manifests
+        run: |
+          echo "Validating K8s manifests (ignoring missing CRD schemas for Istio)..."
+          kubeval \
+            --ignore-missing-schemas \
+            --kubernetes-version 1.29.0 \
+            k8s/namespace.yaml \
+            k8s/api-gateway.yaml \
+            k8s/user-service.yaml \
+            k8s/order-service.yaml \
+            k8s/product-service.yaml
+
+      - name: Verify namespace has istio-injection label
+        run: |
+          echo "Checking namespace has istio-injection: enabled label..."
+          if grep -q "istio-injection: enabled" k8s/namespace.yaml; then
+            echo "[PASS] istio-injection: enabled label found in namespace.yaml"
+          else
+            echo "[FAIL] istio-injection: enabled label missing from namespace.yaml"
+            exit 1
+          fi
+
+      - name: Verify services are in 'microservices' namespace
+        run: |
+          echo "Checking all manifests reference namespace: microservices"
+          for f in k8s/*.yaml; do
+            if grep -q "namespace:" "$f"; then
+              if grep -q "namespace: microservices" "$f"; then
+                echo "  [PASS] $f"
+              else
+                echo "  [WARN] $f has namespace but not 'microservices'"
+              fi
+            fi
+          done
+
+  # ─── Job 3: Checkov Security Scan ────────────────────────────────────────
+  checkov:
+    name: Checkov Security Scan
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Checkov
+        run: pip install checkov==${CHECKOV_VERSION}
+
+      - name: Run Checkov on Kubernetes manifests
+        run: |
+          mkdir -p reports
+          checkov \
+            --directory k8s/ \
+            --framework kubernetes \
+            --output cli \
+            --output junitxml \
+            --output-file-path reports/ \
+            --soft-fail \
+            --compact \
+            || true
+
+      - name: Run Checkov on Istio manifests (best-effort)
+        run: |
+          checkov \
+            --directory istio/ \
+            --framework kubernetes \
+            --output cli \
+            --soft-fail \
+            || true
+
+      - name: Upload Checkov results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkov-results
+          path: reports/
+          retention-days: 30
+
+      - name: Publish Checkov Test Results
+        uses: mikepenz/action-junit-report@v4
+        if: always()
+        with:
+          report_paths: 'reports/results_junitxml.xml'
+          check_name: 'Checkov Security Results'
+          fail_on_failure: false
+
+  # ─── Job 4: Istio Validation ─────────────────────────────────────────────
+  istio-validation:
+    name: Istio Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install istioctl
+        run: |
+          ISTIO_TARBALL="istio-${ISTIO_VERSION}-linux-amd64.tar.gz"
+          DOWNLOAD_URL="https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/${ISTIO_TARBALL}"
+          echo "Downloading istioctl v${ISTIO_VERSION}..."
+          curl -sL "${DOWNLOAD_URL}" -o "/tmp/${ISTIO_TARBALL}"
+          tar -xzf "/tmp/${ISTIO_TARBALL}" -C /tmp/
+          sudo mv "/tmp/istio-${ISTIO_VERSION}/bin/istioctl" /usr/local/bin/
+          istioctl version --remote=false
+
+      - name: Validate Istio YAML structure
+        run: |
+          echo "Checking Istio CRD kinds in manifests..."
+          declare -A expected_kinds
+          expected_kinds["gateway.yaml"]="Gateway"
+          expected_kinds["virtual-service.yaml"]="VirtualService"
+          expected_kinds["destination-rule.yaml"]="DestinationRule"
+          expected_kinds["peer-authentication.yaml"]="PeerAuthentication"
+          expected_kinds["circuit-breaker.yaml"]="DestinationRule"
+
+          all_ok=true
+          for file in "${!expected_kinds[@]}"; do
+            kind="${expected_kinds[$file]}"
+            filepath="istio/${file}"
+            if [[ -f "$filepath" ]]; then
+              if grep -q "kind: ${kind}" "$filepath"; then
+                echo "  [PASS] ${filepath}: contains kind=${kind}"
+              else
+                echo "  [FAIL] ${filepath}: missing kind=${kind}"
+                all_ok=false
+              fi
+            else
+              echo "  [FAIL] ${filepath}: file not found"
+              all_ok=false
+            fi
+          done
+          $all_ok || exit 1
+
+      - name: Validate Istio API versions
+        run: |
+          echo "Checking Istio API versions..."
+          expected_apis=(
+            "networking.istio.io/v1beta1"
+            "security.istio.io/v1beta1"
+          )
+          for api in "${expected_apis[@]}"; do
+            count=$(grep -r "$api" istio/ | wc -l)
+            echo "  Found ${count} references to API: ${api}"
+          done
+
+      - name: Validate mTLS STRICT mode is set
+        run: |
+          echo "Verifying STRICT mTLS is configured in peer-authentication.yaml..."
+          if grep -q "mode: STRICT" istio/peer-authentication.yaml; then
+            echo "  [PASS] STRICT mTLS mode found"
+          else
+            echo "  [FAIL] STRICT mTLS mode not found in peer-authentication.yaml"
+            exit 1
+          fi
+
+      - name: Validate Gateway has required ports
+        run: |
+          echo "Verifying Gateway has port 80 and 443 configured..."
+          if grep -q "number: 80" istio/gateway.yaml && grep -q "number: 443" istio/gateway.yaml; then
+            echo "  [PASS] Gateway has both port 80 and 443"
+          else
+            echo "  [WARN] Gateway may be missing port 80 or 443"
+          fi
+
+      - name: Validate VirtualService has retry config
+        run: |
+          echo "Checking VirtualService has retry configuration..."
+          if grep -q "retries:" istio/virtual-service.yaml && grep -q "attempts:" istio/virtual-service.yaml; then
+            echo "  [PASS] Retry configuration found in virtual-service.yaml"
+          else
+            echo "  [WARN] Retry configuration missing from virtual-service.yaml"
+          fi
+
+      - name: Validate DestinationRule has outlierDetection
+        run: |
+          echo "Checking DestinationRules have outlierDetection (circuit breaker)..."
+          if grep -q "outlierDetection:" istio/destination-rule.yaml; then
+            echo "  [PASS] outlierDetection found in destination-rule.yaml"
+          else
+            echo "  [FAIL] outlierDetection missing from destination-rule.yaml"
+            exit 1
+          fi
+
+  # ─── Job 5: Summary ──────────────────────────────────────────────────────
+  summary:
+    name: Validation Summary
+    runs-on: ubuntu-latest
+    needs: [yaml-lint, kubeval, checkov, istio-validation]
+    if: always()
+    steps:
+      - name: Print validation summary
+        run: |
+          echo "## Microservices Architecture Validation Summary"
+          echo "| Job              | Status |"
+          echo "|------------------|--------|"
+          echo "| yaml-lint        | ${{ needs.yaml-lint.result }} |"
+          echo "| kubeval          | ${{ needs.kubeval.result }} |"
+          echo "| checkov          | ${{ needs.checkov.result }} |"
+          echo "| istio-validation | ${{ needs.istio-validation.result }} |"

@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: microservices
+  labels:
+    name: microservices
+    istio-injection: enabled
+    environment: production
+    managed-by: helm
+    team: platform
+  annotations:
+    description: "Namespace for microservices with Istio service mesh enabled"
+    contact: "platform-team@company.com"
+    istio.io/rev: "default"

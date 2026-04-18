@@ -1,0 +1,165 @@
+---
+# VirtualService: routes external traffic from the Gateway to the API Gateway,
+# then internal traffic from the API Gateway to each backend microservice.
+
+# ── External VirtualService: Gateway → API Gateway ────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: microservices-vs
+  namespace: microservices
+  labels:
+    app: microservices
+    component: istio
+  annotations:
+    description: "Top-level VirtualService binding the Gateway to the api-gateway service"
+spec:
+  hosts:
+    - "*"
+  gateways:
+    - microservices-gateway
+  http:
+    # Route all traffic entering via the Gateway to the api-gateway service
+    - match:
+        - uri:
+            prefix: /
+      route:
+        - destination:
+            host: api-gateway
+            port:
+              number: 80
+      timeout: 30s
+      retries:
+        attempts: 3
+        perTryTimeout: 10s
+        retryOn: "connect-failure,refused-stream,unavailable,5xx"
+
+---
+# ── Internal VirtualService: API Gateway → User Service ───────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: user-service-vs
+  namespace: microservices
+  labels:
+    app: user-service
+    component: istio
+spec:
+  hosts:
+    - user-service
+  http:
+    - match:
+        - uri:
+            prefix: /users
+      route:
+        - destination:
+            host: user-service
+            port:
+              number: 8080
+            subset: v1
+          weight: 100
+      timeout: 5s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: "connect-failure,refused-stream,unavailable,retriable-4xx,5xx"
+      fault:
+        # Uncomment to test fault injection (chaos engineering)
+        # delay:
+        #   percentage:
+        #     value: 10.0
+        #   fixedDelay: 2s
+        # abort:
+        #   percentage:
+        #     value: 5.0
+        #   httpStatus: 503
+      headers:
+        request:
+          add:
+            x-forwarded-by: "istio-proxy"
+        response:
+          add:
+            x-service-version: "v1"
+
+---
+# ── Internal VirtualService: API Gateway → Order Service ──────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: order-service-vs
+  namespace: microservices
+  labels:
+    app: order-service
+    component: istio
+spec:
+  hosts:
+    - order-service
+  http:
+    - match:
+        - uri:
+            prefix: /orders
+      route:
+        - destination:
+            host: order-service
+            port:
+              number: 8080
+            subset: v1
+          weight: 100
+      timeout: 5s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: "connect-failure,refused-stream,unavailable,retriable-4xx,5xx"
+      headers:
+        request:
+          add:
+            x-forwarded-by: "istio-proxy"
+        response:
+          add:
+            x-service-version: "v1"
+
+---
+# ── Internal VirtualService: API Gateway → Product Service ────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: product-service-vs
+  namespace: microservices
+  labels:
+    app: product-service
+    component: istio
+spec:
+  hosts:
+    - product-service
+  http:
+    - match:
+        - uri:
+            prefix: /products
+      route:
+        - destination:
+            host: product-service
+            port:
+              number: 8080
+            subset: v1
+          weight: 100
+          # To enable canary traffic splitting, adjust weights, e.g.:
+          # - destination:
+          #     host: product-service
+          #     subset: v1
+          #   weight: 90
+          # - destination:
+          #     host: product-service
+          #     subset: v2
+          #   weight: 10
+      timeout: 5s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: "connect-failure,refused-stream,unavailable,retriable-4xx,5xx"
+      headers:
+        request:
+          add:
+            x-forwarded-by: "istio-proxy"
+        response:
+          add:
+            x-service-version: "v1"

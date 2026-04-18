@@ -1,0 +1,271 @@
+---
+# ConfigMap containing the nginx reverse-proxy configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-config
+  namespace: microservices
+  labels:
+    app: api-gateway
+    component: config
+data:
+  nginx.conf: |
+    user  nginx;
+    worker_processes  auto;
+    error_log  /var/log/nginx/error.log warn;
+    pid        /var/run/nginx.pid;
+
+    events {
+        worker_connections  1024;
+        use epoll;
+        multi_accept on;
+    }
+
+    http {
+        include       /etc/nginx/mime.types;
+        default_type  application/octet-stream;
+
+        # Logging format with request tracing headers
+        log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                        '$status $body_bytes_sent "$http_referer" '
+                        '"$http_user_agent" "$http_x_forwarded_for" '
+                        'rt=$request_time uct="$upstream_connect_time" '
+                        'uht="$upstream_header_time" urt="$upstream_response_time"';
+
+        access_log  /var/log/nginx/access.log  main;
+
+        sendfile        on;
+        tcp_nopush      on;
+        tcp_nodelay     on;
+        keepalive_timeout  65;
+        gzip  on;
+        gzip_types text/plain application/json application/javascript text/css;
+
+        # Upstream definitions
+        upstream user-service {
+            server user-service:8080;
+            keepalive 32;
+        }
+
+        upstream order-service {
+            server order-service:8080;
+            keepalive 32;
+        }
+
+        upstream product-service {
+            server product-service:8080;
+            keepalive 32;
+        }
+
+        server {
+            listen 80;
+            server_name _;
+
+            # Health check endpoint (no upstream routing)
+            location /health {
+                access_log off;
+                return 200 '{"status":"healthy","service":"api-gateway"}';
+                add_header Content-Type application/json;
+            }
+
+            # Ready check endpoint
+            location /ready {
+                access_log off;
+                return 200 '{"status":"ready"}';
+                add_header Content-Type application/json;
+            }
+
+            # Route /users/** → user-service
+            location /users {
+                proxy_pass         http://user-service;
+                proxy_http_version 1.1;
+                proxy_set_header   Connection        "";
+                proxy_set_header   Host              $host;
+                proxy_set_header   X-Real-IP         $remote_addr;
+                proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+                proxy_set_header   X-Forwarded-Proto $scheme;
+                proxy_set_header   X-Request-ID      $request_id;
+                proxy_connect_timeout 5s;
+                proxy_read_timeout    30s;
+                proxy_send_timeout    30s;
+            }
+
+            # Route /orders/** → order-service
+            location /orders {
+                proxy_pass         http://order-service;
+                proxy_http_version 1.1;
+                proxy_set_header   Connection        "";
+                proxy_set_header   Host              $host;
+                proxy_set_header   X-Real-IP         $remote_addr;
+                proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+                proxy_set_header   X-Forwarded-Proto $scheme;
+                proxy_set_header   X-Request-ID      $request_id;
+                proxy_connect_timeout 5s;
+                proxy_read_timeout    30s;
+                proxy_send_timeout    30s;
+            }
+
+            # Route /products/** → product-service
+            location /products {
+                proxy_pass         http://product-service;
+                proxy_http_version 1.1;
+                proxy_set_header   Connection        "";
+                proxy_set_header   Host              $host;
+                proxy_set_header   X-Real-IP         $remote_addr;
+                proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+                proxy_set_header   X-Forwarded-Proto $scheme;
+                proxy_set_header   X-Request-ID      $request_id;
+                proxy_connect_timeout 5s;
+                proxy_read_timeout    30s;
+                proxy_send_timeout    30s;
+            }
+
+            # Default: 404 for unknown routes
+            location / {
+                return 404 '{"error":"route not found","message":"Available routes: /users, /orders, /products"}';
+                add_header Content-Type application/json;
+            }
+        }
+    }
+
+---
+# Deployment for the API Gateway (nginx reverse proxy)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: microservices
+  labels:
+    app: api-gateway
+    version: v1
+    component: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9113"
+        prometheus.io/path: "/metrics"
+        sidecar.istio.io/proxyCPU: "100m"
+        sidecar.istio.io/proxyMemory: "128Mi"
+    spec:
+      serviceAccountName: api-gateway-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101    # nginx user
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: api-gateway
+          image: nginx:1.25
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+            - name: nginx-logs
+              mountPath: /var/log/nginx
+
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: api-gateway-config
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+        - name: nginx-logs
+          emptyDir: {}
+
+      terminationGracePeriodSeconds: 30
+
+---
+# ServiceAccount for API Gateway
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-gateway-sa
+  namespace: microservices
+  labels:
+    app: api-gateway
+
+---
+# LoadBalancer Service — entry point from the outside world
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: microservices
+  labels:
+    app: api-gateway
+    component: gateway
+  annotations:
+    description: "Public LoadBalancer service for the API Gateway"
+spec:
+  type: LoadBalancer
+  selector:
+    app: api-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+  sessionAffinity: None

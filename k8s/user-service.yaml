@@ -1,0 +1,265 @@
+---
+# Deployment for the User microservice
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user-service
+  namespace: microservices
+  labels:
+    app: user-service
+    version: v1
+    component: backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: user-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: user-service
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+        sidecar.istio.io/proxyCPU: "100m"
+        sidecar.istio.io/proxyMemory: "128Mi"
+    spec:
+      serviceAccountName: user-service-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: user-service
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          command: ["python3", "-c"]
+          args:
+            - |
+              import json
+              import http.server
+              import socketserver
+              import os
+              from datetime import datetime
+
+              PORT = int(os.environ.get('PORT', 8080))
+              POD_NAME = os.environ.get('POD_NAME', 'unknown')
+
+              USERS = [
+                {"id": 1, "name": "Alice Johnson", "email": "alice@example.com", "role": "admin",   "created_at": "2024-01-15"},
+                {"id": 2, "name": "Bob Smith",     "email": "bob@example.com",   "role": "user",    "created_at": "2024-02-20"},
+                {"id": 3, "name": "Carol White",   "email": "carol@example.com", "role": "manager", "created_at": "2024-03-10"},
+              ]
+
+              class UserHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                  if self.path == '/health':
+                    body = json.dumps({"status": "healthy", "service": "user-service", "pod": POD_NAME}).encode()
+                    self.send_response(200)
+                  elif self.path == '/ready':
+                    body = json.dumps({"status": "ready"}).encode()
+                    self.send_response(200)
+                  elif self.path == '/metrics':
+                    body = b'# HELP user_service_up User service availability\n# TYPE user_service_up gauge\nuser_service_up 1\n'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/plain; version=0.0.4')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                  elif self.path == '/users' or self.path == '/users/':
+                    body = json.dumps({"service": "user-service", "pod": POD_NAME, "timestamp": datetime.utcnow().isoformat() + "Z", "users": USERS, "total": len(USERS)}).encode()
+                    self.send_response(200)
+                  elif self.path.startswith('/users/'):
+                    try:
+                      user_id = int(self.path.split('/')[-1])
+                      user = next((u for u in USERS if u['id'] == user_id), None)
+                      if user:
+                        body = json.dumps({"service": "user-service", "pod": POD_NAME, "user": user}).encode()
+                        self.send_response(200)
+                      else:
+                        body = json.dumps({"error": "user not found", "id": user_id}).encode()
+                        self.send_response(404)
+                    except (ValueError, IndexError):
+                      body = json.dumps({"error": "invalid user id"}).encode()
+                      self.send_response(400)
+                  else:
+                    body = json.dumps({"error": "not found"}).encode()
+                    self.send_response(404)
+                  self.send_header('Content-Type', 'application/json')
+                  self.send_header('Content-Length', len(body))
+                  self.end_headers()
+                  self.wfile.write(body)
+                def log_message(self, format, *args):
+                  print(f"[{datetime.utcnow().isoformat()}] {self.address_string()} {format % args}")
+
+              print(f"User service starting on port {PORT}, pod={POD_NAME}")
+              with socketserver.TCPServer(("", PORT), UserHandler) as httpd:
+                httpd.serve_forever()
+
+          env:
+            - name: PORT
+              value: "8080"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 10
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1001
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp-dir
+          emptyDir: {}
+
+      terminationGracePeriodSeconds: 30
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - user-service
+                topologyKey: kubernetes.io/hostname
+
+---
+# ServiceAccount for User Service
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: user-service-sa
+  namespace: microservices
+  labels:
+    app: user-service
+
+---
+# ClusterIP Service for User Service (internal communication only)
+apiVersion: v1
+kind: Service
+metadata:
+  name: user-service
+  namespace: microservices
+  labels:
+    app: user-service
+    component: backend
+spec:
+  type: ClusterIP
+  selector:
+    app: user-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+
+---
+# HorizontalPodAutoscaler for User Service
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: user-service-hpa
+  namespace: microservices
+  labels:
+    app: user-service
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: user-service
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+---
+# PodDisruptionBudget for User Service
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: user-service-pdb
+  namespace: microservices
+  labels:
+    app: user-service
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: user-service

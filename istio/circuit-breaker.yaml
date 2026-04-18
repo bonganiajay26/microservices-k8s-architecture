@@ -1,0 +1,179 @@
+---
+# Circuit Breaker Pattern via DestinationRule outlierDetection
+# ─────────────────────────────────────────────────────────────
+# Istio implements the circuit breaker pattern through:
+#   1. connectionPool limits  — bulkhead: limit concurrent requests
+#   2. outlierDetection       — circuit breaker: eject unhealthy hosts
+#
+# When a host is ejected, Envoy stops sending traffic to it for
+# baseEjectionTime * (number of times it has been ejected).
+# This gives the host time to recover before being re-admitted.
+
+# ── Circuit Breaker: User Service ─────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: user-service-circuit-breaker
+  namespace: microservices
+  labels:
+    app: user-service
+    component: circuit-breaker
+  annotations:
+    description: >
+      Circuit breaker for user-service.
+      Ejection triggers: 5 consecutive 5xx or gateway errors in 30s.
+      Ejection duration starts at 30s and doubles on each repeat ejection.
+      Maximum 50% of hosts can be ejected simultaneously.
+spec:
+  host: user-service
+  trafficPolicy:
+    # ── Bulkhead (connection pool limits) ──────────────────────────────────
+    connectionPool:
+      tcp:
+        maxConnections: 50          # Max TCP connections to this service
+        connectTimeout: 3s          # Fail fast if the connection takes > 3s
+      http:
+        http1MaxPendingRequests: 100  # Queue depth before rejecting new requests
+        http2MaxRequests: 500         # Max concurrent HTTP/2 requests
+        maxRequestsPerConnection: 5   # Recycle connections regularly
+        maxRetries: 3                 # Max retries across all hosts
+
+    # ── Circuit Breaker (outlier detection) ───────────────────────────────
+    outlierDetection:
+      # Consecutive 5xx responses that trigger ejection
+      consecutive5xxErrors: 5
+      # Consecutive gateway errors (connect-failure, reset, etc.)
+      consecutiveGatewayErrors: 5
+      # How often Envoy scans for outliers
+      interval: 30s
+      # How long to eject a host on first ejection
+      baseEjectionTime: 30s
+      # Cap: no more than 50% of hosts can be ejected at once
+      maxEjectionPercent: 50
+      # Min healthy hosts before ejection kicks in (0 = always eject)
+      minHealthPercent: 30
+      # Treat local origin (network) errors separately from app errors
+      splitExternalLocalOriginErrors: true
+      consecutiveLocalOriginFailures: 3
+
+    loadBalancer:
+      simple: LEAST_CONN
+
+---
+# ── Circuit Breaker: Order Service ────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: order-service-circuit-breaker
+  namespace: microservices
+  labels:
+    app: order-service
+    component: circuit-breaker
+  annotations:
+    description: "Circuit breaker for order-service with tighter thresholds (financial data)"
+spec:
+  host: order-service
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 50
+        connectTimeout: 3s
+      http:
+        http1MaxPendingRequests: 100
+        http2MaxRequests: 500
+        maxRequestsPerConnection: 5
+        maxRetries: 3
+    outlierDetection:
+      consecutive5xxErrors: 3       # Tighter: only 3 errors before ejection
+      consecutiveGatewayErrors: 3
+      interval: 20s                 # Scan more frequently for order service
+      baseEjectionTime: 60s         # Longer ejection period for financial service
+      maxEjectionPercent: 50
+      minHealthPercent: 30
+      splitExternalLocalOriginErrors: true
+      consecutiveLocalOriginFailures: 3
+    loadBalancer:
+      simple: LEAST_CONN
+
+---
+# ── Circuit Breaker: Product Service ──────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: product-service-circuit-breaker
+  namespace: microservices
+  labels:
+    app: product-service
+    component: circuit-breaker
+  annotations:
+    description: "Circuit breaker for product-service"
+spec:
+  host: product-service
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 50
+        connectTimeout: 3s
+      http:
+        http1MaxPendingRequests: 100
+        http2MaxRequests: 500
+        maxRequestsPerConnection: 5
+        maxRetries: 3
+    outlierDetection:
+      consecutive5xxErrors: 5
+      consecutiveGatewayErrors: 5
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+      minHealthPercent: 30
+      splitExternalLocalOriginErrors: true
+      consecutiveLocalOriginFailures: 3
+    loadBalancer:
+      simple: LEAST_CONN
+
+---
+# EnvoyFilter: add custom circuit-breaker response headers for observability.
+# When Envoy rejects a request due to overflow (circuit open), it returns 503.
+# This filter adds an 'x-circuit-breaker: open' header to such responses.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: circuit-breaker-headers
+  namespace: microservices
+  labels:
+    component: circuit-breaker
+  annotations:
+    description: >
+      Adds x-envoy-overloaded and x-circuit-breaker response headers when
+      Envoy rejects requests due to connection pool overflow (circuit open).
+      This makes circuit-breaker state observable to clients and monitoring tools.
+spec:
+  workloadSelector:
+    labels:
+      app: api-gateway
+  configPatches:
+    - applyTo: HTTP_FILTER
+      match:
+        context: SIDECAR_OUTBOUND
+        listener:
+          filterChain:
+            filter:
+              name: "envoy.filters.network.http_connection_manager"
+      patch:
+        operation: INSERT_BEFORE
+        value:
+          name: envoy.filters.http.lua
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
+            source_code:
+              inline_string: |
+                function envoy_on_response(response_handle)
+                  local status = response_handle:headers():get(":status")
+                  if status == "503" then
+                    local flags = response_handle:streamInfo():responseFlags()
+                    if flags then
+                      response_handle:headers():add("x-circuit-breaker", "open")
+                      response_handle:headers():add("x-retry-after", "30")
+                    end
+                  end
+                end

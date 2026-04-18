@@ -1,0 +1,38 @@
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: microservices-gateway
+  namespace: microservices
+  labels:
+    app: microservices-gateway
+    component: istio
+  annotations:
+    description: "Istio Gateway accepting HTTP/HTTPS traffic for microservices"
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    # HTTP on port 80 — redirects to HTTPS in production; kept open for dev/demo
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "*"
+      # Uncomment the block below to enforce HTTPS redirect in production:
+      # tls:
+      #   httpsRedirect: true
+
+    # HTTPS on port 443 — terminate TLS at the ingress gateway
+    - port:
+        number: 443
+        name: https
+        protocol: HTTPS
+      hosts:
+        - "*"
+      tls:
+        mode: SIMPLE
+        # Reference the TLS secret created via kubectl or cert-manager:
+        # kubectl create secret tls microservices-tls \
+        #   --cert=path/to/cert.pem --key=path/to/key.pem -n istio-system
+        credentialName: microservices-tls

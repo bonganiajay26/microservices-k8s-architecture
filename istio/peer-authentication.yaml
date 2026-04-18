@@ -1,0 +1,124 @@
+---
+# PeerAuthentication: enforce STRICT mTLS for all pods in the microservices namespace.
+# With STRICT mode, all traffic between Envoy sidecars is mutually authenticated and
+# encrypted. Pods without a sidecar (e.g. Jobs) will be rejected.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: microservices-mtls-strict
+  namespace: microservices
+  labels:
+    app: microservices
+    component: security
+    policy: mtls-strict
+  annotations:
+    description: >
+      Enforces STRICT mTLS across the entire microservices namespace.
+      All inter-service communication must be mutually authenticated via Istio-issued
+      certificates. Plain-text traffic is rejected.
+spec:
+  # Apply to ALL workloads in the namespace (no selector = namespace-wide policy)
+  mtls:
+    mode: STRICT
+
+---
+# Per-workload PeerAuthentication overrides (optional fine-grained control)
+# These can override the namespace-level policy for specific workloads.
+
+# Allow PERMISSIVE mode for the api-gateway if external (non-mesh) clients
+# need to reach it without a sidecar (e.g. health checks from an LB).
+# Comment out to keep STRICT for everything.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: api-gateway-mtls
+  namespace: microservices
+  labels:
+    app: api-gateway
+    component: security
+spec:
+  selector:
+    matchLabels:
+      app: api-gateway
+  mtls:
+    # PERMISSIVE allows both plaintext (e.g. LoadBalancer health probes) and mTLS
+    # Change to STRICT once health probes are routed through the mesh
+    mode: PERMISSIVE
+  portLevelMtls:
+    # Port 80 is the public-facing port; keep permissive for external traffic
+    80:
+      mode: PERMISSIVE
+
+---
+# AuthorizationPolicy: restrict which services can call each backend.
+# This implements zero-trust network policy on top of mTLS.
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: user-service-authz
+  namespace: microservices
+  labels:
+    app: user-service
+    component: security
+spec:
+  selector:
+    matchLabels:
+      app: user-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/microservices/sa/api-gateway-sa"
+      to:
+        - operation:
+            methods: ["GET", "POST", "PUT", "DELETE"]
+            paths: ["/users", "/users/*", "/health", "/ready", "/metrics"]
+
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: order-service-authz
+  namespace: microservices
+  labels:
+    app: order-service
+    component: security
+spec:
+  selector:
+    matchLabels:
+      app: order-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/microservices/sa/api-gateway-sa"
+      to:
+        - operation:
+            methods: ["GET", "POST", "PUT", "DELETE"]
+            paths: ["/orders", "/orders/*", "/health", "/ready", "/metrics"]
+
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: product-service-authz
+  namespace: microservices
+  labels:
+    app: product-service
+    component: security
+spec:
+  selector:
+    matchLabels:
+      app: product-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/microservices/sa/api-gateway-sa"
+      to:
+        - operation:
+            methods: ["GET", "POST", "PUT", "DELETE"]
+            paths: ["/products", "/products/*", "/health", "/ready", "/metrics"]
